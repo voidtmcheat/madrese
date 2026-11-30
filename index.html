@@ -826,14 +826,16 @@ const SYNC=(()=>{
   const hex=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
   const load=()=>{try{return JSON.parse(localStorage.getItem(QK))||[]}catch(e){return[]}};
   const store=q=>{try{localStorage.setItem(QK,JSON.stringify(q.slice(-500)))}catch(e){}};
-  const token=()=>{let t=null;try{t=localStorage.getItem('shahr2token')}catch(e){}if(!t){t=hex();try{localStorage.setItem('shahr2token',t)}catch(e){}}return t};
   let busy=false;
   async function flush(){
     if(!on||busy)return;busy=true;
     try{
-      for(let q=load();q.length;q=load()){
+      for(;;){
+        const a=AUTH.get();if(!a)break;
+        const q=load().filter(x=>x.user===a.user);if(!q.length)break; /* هر نتیجه فقط با حساب صاحبش فرستاده می‌شود */
         const who=JSON.stringify(q[0].student),batch=q.filter(x=>JSON.stringify(x.student)===who).slice(0,40);
-        const res=await fetch('api.php',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:token(),student:q[0].student,results:batch.map(x=>x.result).filter(Boolean)})});
+        const res=await fetch('api.php',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'sync',auth:a.auth,student:q[0].student,results:batch.map(x=>x.result).filter(Boolean)})});
+        if(res.status===401){busy=false;sessionEnded();return}
         if(res.ok){if((await res.json()).ok!==true)break}
         else if(res.status!==422)break; /* ۴۲۲ یعنی داده نامعتبر است و دوباره فرستادنش فایده ندارد */
         const sent=new Set(batch.map(x=>x.id));store(load().filter(x=>!sent.has(x.id)));
@@ -842,13 +844,86 @@ const SYNC=(()=>{
     busy=false;
   }
   const push=(p,r)=>{
-    if(!on)return;
+    const a=AUTH.get();if(!on||!a)return;
     const student={first:p.first,last:p.last,province:p.province,city:p.city,school:p.school,grade:+p.grade,gender:p.gender};
-    store([...load(),{id:hex(),student,result:r?{...r,uid:hex(),time:Date.now()}:null}]);flush();
+    store([...load(),{id:hex(),user:a.user,student,result:r?{...r,uid:hex(),time:Date.now()}:null}]);flush();
   };
   if(on){addEventListener('online',flush);setInterval(flush,60000);setTimeout(flush,1000)}
   return {on,push,flush};
 })();
+/* ───── حساب کاربری: نام کاربری و رمز ───── */
+const AUTH=(()=>{
+  const KEY='shahr2account',LOCAL='shahr2users',online=location.protocol.startsWith('http');
+  const read=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))||d}catch(e){return d}};
+  const write=(k,v)=>{try{v===null?localStorage.removeItem(k):localStorage.setItem(k,JSON.stringify(v))}catch(e){}};
+  const digits=v=>v.replace(/[۰-۹]/g,c=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(c)).replace(/[٠-٩]/g,c=>'٠١٢٣٤٥٦٧٨٩'.indexOf(c));
+  const userName=v=>digits(v.trim()).replace(/ي/g,'ی').replace(/ك/g,'ک').toLowerCase();
+  const get=()=>{const a=read(KEY,null);return a&&a.user&&(!online||a.auth)?a:null};
+  const check=(u,pw)=>!/^[\p{L}\p{N}_.]{3,30}$/u.test(u)?'نام کاربری باید ۳ تا ۳۰ حرف یا عدد باشد (بدون فاصله).':pw.length<6?'رمز باید دست‌کم ۶ نویسه باشد.':new TextEncoder().encode(pw).length>72?'رمز خیلی بلند است.':'';
+  const api=async body=>{
+    try{const r=await fetch('api.php',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});return {status:r.status,data:await r.json()}}
+    catch(e){return {status:0,data:{}}}
+  };
+  const MSG={401:'نام کاربری یا رمز درست نیست.',409:'این نام کاربری قبلاً گرفته شده؛ یکی دیگر بنویس.',422:'اطلاعات پذیرفته نشد.',429:'تلاش زیاد بود؛ کمی بعد دوباره امتحان کن.'};
+  const fail=s=>MSG[s]||'ارتباط با سرور برقرار نشد. اینترنت و هاست را بررسی کن.';
+  /* حالت بدون سرور: رمز به‌صورت هش روی همین دستگاه می‌ماند */
+  const hex=b=>Array.from(new Uint8Array(b),x=>x.toString(16).padStart(2,'0')).join('');
+  const hash=async(pw,salt)=>{
+    const k=await crypto.subtle.importKey('raw',new TextEncoder().encode(pw),'PBKDF2',false,['deriveBits']);
+    return hex(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:new TextEncoder().encode(salt),iterations:100000},k,256));
+  };
+  return {
+    online,get,userName,
+    async register(user,password,student){
+      user=userName(user);password=digits(password);
+      const bad=check(user,password);if(bad)return bad;
+      if(online){
+        const r=await api({action:'register',username:user,password,student});
+        if(r.status!==200||!r.data.auth)return fail(r.status);
+        write(KEY,{user,auth:r.data.auth});return '';
+      }
+      if(!(window.crypto&&crypto.subtle))return 'این مرورگر از رمز پشتیبانی نمی‌کند.';
+      const users=read(LOCAL,{});if(Object.hasOwn(users,user))return MSG[409];
+      const salt=hex(crypto.getRandomValues(new Uint8Array(16)));
+      users[user]={salt,hash:await hash(password,salt),student};write(LOCAL,users);write(KEY,{user});return '';
+    },
+    async login(user,password){
+      user=userName(user);password=digits(password);
+      if(!user||!password)return {error:'نام کاربری و رمز را بنویس.'};
+      if(online){
+        const r=await api({action:'login',username:user,password});
+        if(r.status!==200||!r.data.auth)return {error:fail(r.status)};
+        write(KEY,{user,auth:r.data.auth});return {student:r.data.student};
+      }
+      const users=read(LOCAL,{}),u=Object.hasOwn(users,user)?users[user]:null;
+      if(!u||!(window.crypto&&crypto.subtle)||await hash(password,u.salt)!==u.hash)return {error:MSG[401]};
+      write(KEY,{user});return {student:u.student};
+    },
+    saveLocal(student){
+      const a=get();if(online||!a)return;
+      const users=read(LOCAL,{});if(users[a.user]){users[a.user].student=student;write(LOCAL,users)}
+    },
+    forget(){write(KEY,null)},
+    async logout(){const a=get();if(online&&a)await api({action:'logout',auth:a.auth});write(KEY,null)}
+  };
+})();
+let draft=null;
+/* نشست روی سرور دیگر معتبر نیست (مثلاً مدیر رمز را عوض کرده) */
+function sessionEnded(){AUTH.forget();if(!R){draft=prof||draft;prof=null;$('#profBtn').hidden=true;loginPage('دوباره وارد شو.')}}
+function loginPage(msg=''){
+  stopLesson();R=null;
+  paint(`<div class="card"><h2>🔑 ورود</h2><label class="field">نام کاربری<input id="lu" autocomplete="username" maxlength="30"></label><label class="field">رمز<input id="lp" type="password" autocomplete="current-password" maxlength="72"></label><p class="err" id="pe" role="alert"></p><div class="row"><button class="btn" id="lgo">ورود ✔️</button><button class="btn alt" id="lreg">ثبت‌نام تازه</button></div><p style="font-size:.85em;opacity:.8">رمزت را فراموش کردی؟ ${AUTH.online?'به مدیر سایت بگو رمز تازه بدهد.':'بدون سرور راهی برای بازیابی نیست.'}</p></div>`);
+  $('#pe').textContent=msg;
+  $('#lreg').onclick=()=>profile();
+  $('#lgo').onclick=async()=>{
+    const b=$('#lgo');b.disabled=true;$('#pe').textContent='کمی صبر کن…';
+    const r=await AUTH.login($('#lu').value,$('#lp').value);
+    if(!b.isConnected)return;
+    if(r.error){b.disabled=false;$('#pe').textContent=r.error;return}
+    if(valid(r.student)){prof=r.student;draft=null;saveProf();dbTry(()=>DB.saveStudent(prof));SYNC.flush();header();home()}
+    else{prof=null;draft=r.student;profile()}
+  };
+}
 /* خطای دیتابیس نباید بازی را متوقف کند */
 const dbTry=f=>{try{f().catch(()=>{})}catch(e){}};
 const record=(round,status)=>{if(!prof||!round)return;const r={part:round.t.name,level:round.t.l,good:round.good,total:round.list.length,status};dbTry(()=>DB.addResult(prof,r));SYNC.push(prof,r)};
@@ -868,23 +943,32 @@ async function reportPage(){
   if(c){let sure=false;c.onclick=async()=>{if(!sure){sure=true;c.textContent='برای پاک شدن دوباره بزن';return}await DB.clearResults(prof);reportPage()}}
 }
 
-try{const x=JSON.parse(localStorage.getItem('shahr2profile'));if(valid(x))prof=x}catch(e){}
+try{const x=JSON.parse(localStorage.getItem('shahr2profile'));if(valid(x)){if(AUTH.get())prof=x;else draft=x}}catch(e){}
 if(prof){dbTry(()=>DB.saveStudent(prof));SYNC.push(prof,null)}
 const esc=v=>v.replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 $('#repBtn').onclick=()=>reportPage();
 function header(){const b=$('#profBtn');b.hidden=!prof;if(prof)b.textContent='👤 '+prof.first+' | '+GRADES[prof.grade]}
 function profile(){
-  stopLesson();R=null;const x=prof||{first:'',last:'',school:'',grade:-1,province:'',city:'',gender:''};
+  stopLesson();R=null;const account=AUTH.get(),x=prof||draft||{first:'',last:'',school:'',grade:-1,province:'',city:'',gender:''};
   const opts=(L,v)=>'<option value="">انتخاب کن</option>'+L.map(n=>`<option${n===v?' selected':''}>${n}</option>`).join('');
   const f=(id,l,v,ph)=>`<label class="field">${l}<input id="${id}" value="${esc(v)}" placeholder="${ph}" autocomplete="off" maxlength="40"></label>`;
-  paint(`<div class="card"><h2>👤 ${prof?'پروفایل من':'ثبت‌نام'}</h2>${f('pf','نام',x.first,'مثلاً علی')}${f('pl','نام خانوادگی',x.last,'مثلاً رضایی')}<label class="field">استان<select id="pp">${opts(Object.keys(CITIES),x.province)}</select></label><label class="field">شهر<select id="pc">${opts(CITIES[x.province]||[],x.city)}</select></label><label class="field">نوع مدرسه<select id="px"><option value="">انتخاب کن</option>${Object.entries(GENDERS).map(([v,n])=>`<option value="${v}"${x.gender===v?' selected':''}>${n}</option>`).join('')}</select></label>${f('ps','نام مدرسه',x.school,'مثلاً باهنر')}<label class="field">کلاس<select id="pg"><option value="-1">انتخاب کن</option>${GRADES.map((g,i)=>`<option value="${i}"${i===x.grade?' selected':''}>${g}</option>`).join('')}</select></label>${SYNC.on?'<p style="font-size:.85em;opacity:.8">اطلاعات ثبت‌نام و نتیجهٔ بازی‌ها در سرور سایت ذخیره می‌شود و مدیر سایت آن را می‌بیند.</p>':''}<p class="err" id="pe" role="alert"></p><div class="row"><button class="btn" id="psave">ذخیره ✔️</button>${prof?'<button class="btn alt" id="pcancel">انصراف</button>':''}</div></div>`);
+  paint(`<div class="card"><h2>👤 ${account?'پروفایل من':'ثبت‌نام'}</h2>${account?`<p>نام کاربری: <bdi>${esc(account.user)}</bdi></p>`:`<label class="field">نام کاربری<input id="pu" autocomplete="username" maxlength="30" placeholder="مثلاً ali.rezaei"></label><label class="field">رمز (دست‌کم ۶ نویسه)<input id="pw" type="password" autocomplete="new-password" maxlength="72"></label><label class="field">تکرار رمز<input id="pw2" type="password" autocomplete="new-password" maxlength="72"></label>`}${f('pf','نام',x.first,'مثلاً علی')}${f('pl','نام خانوادگی',x.last,'مثلاً رضایی')}<label class="field">استان<select id="pp">${opts(Object.keys(CITIES),x.province)}</select></label><label class="field">شهر<select id="pc">${opts(CITIES[x.province]||[],x.city)}</select></label><label class="field">نوع مدرسه<select id="px"><option value="">انتخاب کن</option>${Object.entries(GENDERS).map(([v,n])=>`<option value="${v}"${x.gender===v?' selected':''}>${n}</option>`).join('')}</select></label>${f('ps','نام مدرسه',x.school,'مثلاً باهنر')}<label class="field">کلاس<select id="pg"><option value="-1">انتخاب کن</option>${GRADES.map((g,i)=>`<option value="${i}"${i===x.grade?' selected':''}>${g}</option>`).join('')}</select></label>${SYNC.on?'<p style="font-size:.85em;opacity:.8">اطلاعات ثبت‌نام و نتیجهٔ بازی‌ها در سرور سایت ذخیره می‌شود و مدیر سایت آن را می‌بیند.</p>':''}<p class="err" id="pe" role="alert"></p><div class="row"><button class="btn" id="psave">${account?'ذخیره ✔️':'ثبت‌نام ✔️'}</button>${prof?'<button class="btn alt" id="pcancel">انصراف</button>':''}${account?'<button class="btn alt" id="pout">🚪 خروج از حساب</button>':'<button class="btn alt" id="plogin">🔑 حساب دارم؛ ورود</button>'}</div></div>`);
+  if(account)$('#pout').onclick=async()=>{$('#pout').disabled=true;await SYNC.flush();await AUTH.logout();prof=null;draft=null;try{localStorage.removeItem('shahr2profile')}catch(e){}$('#profBtn').hidden=true;loginPage()};
+  else $('#plogin').onclick=()=>loginPage();
   $('#pp').onchange=()=>{$('#pc').innerHTML=opts(CITIES[$('#pp').value]||[],'')};
-  $('#psave').onclick=()=>{
+  $('#psave').onclick=async()=>{
     const n={first:norm($('#pf').value),last:norm($('#pl').value),school:norm($('#ps').value),grade:+$('#pg').value,province:$('#pp').value,city:$('#pc').value,gender:$('#px').value};
     const err=!isFa(n.first)?'نام را کامل و فقط با حروف فارسی بنویس.':!isFa(n.last)?'نام خانوادگی را کامل و فقط با حروف فارسی بنویس.':!n.province?'استان را انتخاب کن.':!n.city?'شهر را انتخاب کن.':!knownSchool(n)?'این نام در فهرست مدرسه‌های این شهر نیست. نام دقیق مدرسه را بنویس (مثلاً باهنر).':n.grade<0?'کلاس را انتخاب کن.':genderError(n)||schoolError(n);
     if(err){$('#pe').textContent=err;return}
     if(prof&&prof.branch)n.branch=prof.branch;
-    prof=n;try{localStorage.setItem('shahr2profile',JSON.stringify(n))}catch(e){}dbTry(()=>DB.saveStudent(n));SYNC.push(n,null);
+    if(!account){
+      if($('#pw').value!==$('#pw2').value){$('#pe').textContent='رمز و تکرارش یکی نیستند.';return}
+      const b=$('#psave');b.disabled=true;$('#pe').textContent='کمی صبر کن…';
+      const bad=await AUTH.register($('#pu').value,$('#pw').value,n);
+      if(!b.isConnected)return;
+      if(bad){b.disabled=false;$('#pe').textContent=bad;return}
+    }else AUTH.saveLocal(n);
+    draft=null;prof=n;try{localStorage.setItem('shahr2profile',JSON.stringify(n))}catch(e){}dbTry(()=>DB.saveStudent(n));SYNC.push(n,null);
     header();home();
   };
   if(prof)$('#pcancel').onclick=home;
@@ -993,10 +1077,11 @@ function unitPage(name,i){
 function bookPage(name){
   const S=SUBJECTS[name],U=LESSONS[name]||[],ready=S.bank>0;
   const extra=!ready&&S.parts.length?`<h2>تمرین موضوعی (جدا از درس‌ها)</h2><div class="grid">${S.parts.map(t=>tile(`data-part="${t.id}"`,'#7048e8','#30305c',t.ic,t.name,'۳ سطح','')).join('')}</div><div class="row"><button class="btn" id="svid">🎬 آموزش نکته‌های پایه</button></div>`:'';
-  paint(`<div class="hero"><h1>${S.ic} ${name} هفتم</h1><p>${ready?UNIT(name)+' خودت را انتخاب کن':'سؤال‌های درس‌به‌درس این کتاب هنوز آماده نیست.'}</p></div>${U.length?`<h2>📚 ${UNIT(name)}ها</h2>`:''}<div class="grid">${U.map((c,i)=>tile(S.units[i]?`data-unit="${i}"`:'disabled',S.units[i]?['#1971c2','#2b8a3e','#7048e8','#c2255c','#a8430a'][i%5]:'#6b6795','#30305c',S.ic,UNIT(name)+' '+(c.no||i+1),c.n+(S.units[i]?'':' (به‌زودی)'),'')).join('')}${ready?tile('data-part="'+S.lessonParts.at(-1).id+'"','#8a6d00','#5c4900','👑','آزمون کل','۳ سطح',''):''}</div>${extra}<div class="row"><button class="btn alt" id="sback">📚 کتاب‌های من</button></div>`);
+  paint(`<div class="hero"><h1>${S.ic} ${name} هفتم</h1><p>${ready?UNIT(name)+' خودت را انتخاب کن':'سؤال‌های درس‌به‌درس این کتاب هنوز آماده نیست.'}</p></div>${U.length?`<h2>📚 ${UNIT(name)}ها</h2>`:''}<div class="grid">${U.map((c,i)=>tile(S.units[i]?`data-unit="${i}"`:'disabled',S.units[i]?['#1971c2','#2b8a3e','#7048e8','#c2255c','#a8430a'][i%5]:'#6b6795','#30305c',S.ic,UNIT(name)+' '+(c.no||i+1),c.n+(S.units[i]?'':' (به‌زودی)'),'')).join('')}${ready?tile('data-part="'+S.lessonParts.at(-1).id+'"','#8a6d00','#5c4900','👑','آزمون کل','۳ سطح',''):''}</div>${name==='فارسی'?fgHtml():''}${extra}<div class="row"><button class="btn alt" id="sback">📚 کتاب‌های من</button></div>`);
   document.querySelectorAll('.tile:disabled').forEach(b=>b.classList.add('soon'));
   document.querySelectorAll('[data-unit]').forEach(b=>b.onclick=()=>unitPage(name,+b.dataset.unit));
   document.querySelectorAll('[data-part]').forEach(b=>b.onclick=()=>start(b.dataset.part));
+  document.querySelectorAll('[data-fg]').forEach(b=>b.onclick=()=>fgLesson(b.dataset.fg));
   const v=$('#svid');if(v&&!S.lesson)v.remove();else if(v)v.onclick=()=>video([...solved(S.parts.at(-1),'m',3),...S.lesson.map(([h,L])=>['مرور: '+h,L])],'آموزش '+name,()=>subject(name));
   $('#sback').onclick=home;
 }
@@ -1364,6 +1449,182 @@ const GRADE_MATH={1:['add','sub','missing'],2:['add','sub','missing','place'],3:
 const MATH_BOOKS=['ریاضی','حسابان','هندسه','آمار و احتمال','ریاضی و آمار'];
 const booksFor=name=>prof.grade===11?BOOKS12[name]:MATH_BOOKS.includes(name)?({'هندسه':['pyth','perim','slope'],'آمار و احتمال':['comb','mean']}[name]||(prof.branch==='علوم انسانی'?['roots','lineeq','mean','percent']:GRADE_MATH[prof.grade+1])):null;
 const PARTS12=Object.entries(G12).map(([k,f])=>({id:'h12_'+k,ic:INFO12[k][0],name:INFO12[k][1],lv:{e:many(f('e'),10),m:many(f('m'),10),h:many(f('h'),10)}}));
+/* ───── فارسی هفتم: دستور زبان و آرایه‌های ادبی ───── */
+const FG=(()=>{
+  const W=s=>s.split('،').map(x=>x.trim()),R2=s=>s.trim().split('\n').map(x=>x.split('|').map(y=>y.trim()));
+  const mk=(t,a,wrong,e)=>({t,a,o:mix([a,...mix([...new Set(wrong)].filter(x=>x!==a)).slice(0,3)]),e,k:t+'|'+a});
+  const three=a=>mix([...a]).slice(0,3);
+
+  /* ترکیب وصفی و اضافی */
+  const WAS=W('گلِ زیبا، هوای سرد، مردِ دانا، کتابِ مفید، درختِ بلند، آبِ زلال، دانش‌آموزِ کوشا، شبِ تاریک، دختِر مهربان، پسرِ باادب، راهِ دور، سیبِ سرخ، آسمانِ آبی، لباسِ تمیز، خانهٔ بزرگ، معلمِ دلسوز، کوهِ استوار، صدای دلنشین، میوهٔ تازه، دوستِ صمیمی، روزِ روشن، چایِ داغ، کلاسِ مرتب، سخنِ شیرین، باغِ سرسبز، اسبِ سفید، برفِ سنگین، رودِ خروشان').map(x=>x.replace('دختِر','دخترِ'));
+  const EZA=W('کتابِ علی، درِ کلاس، دستِ مادر، برگِ درخت، آبِ دریا، دیوارِ خانه، صدای باران، کیفِ مریم، زنگِ مدرسه، گلِ باغ، پنجرهٔ اتاق، رنگِ آسمان، نورِ خورشید، قلمِ معلم، خاکِ وطن، صفحهٔ کتاب، چرخِ ماشین، شاخهٔ سیب، لانهٔ پرنده، مردمِ شهر، قلهٔ کوه، دفترِ رضا، حیاطِ مدرسه، سقفِ کلبه، موجِ رود، پدرِ حسین، کلیدِ صندوق، بوی نان');
+  const second=x=>x.split(' ').slice(1).join(' '),first=x=>x.split(' ')[0].replace(/(ِ|ٔ)$/,'').replace(/(ا|و)ی$/,'$1');
+  const combo=l=>()=>{
+    const wasfi=Math.random()<.5,x=pick_(wasfi?WAS:EZA),kind=wasfi?'ترکیب وصفی':'ترکیب اضافی';
+    const why=wasfi?`«${second(x)}» ویژگی «${first(x)}» را می‌گوید؛ پس صفت است و ترکیب وصفی است.`:`«${second(x)}» ویژگی نیست، اسم است (مضاف‌الیه)؛ پس ترکیب اضافی است.`;
+    if(l==='e')return mk(`«${x}» چه نوع ترکیبی است؟`,kind,['ترکیب وصفی','ترکیب اضافی'],why);
+    if(l==='m')return mk(`کدام یک ${kind} است؟`,x,three(wasfi?EZA:WAS),why);
+    return mk(`در ترکیب «${x}»، واژهٔ «${second(x)}» چیست؟`,wasfi?'صفت':'مضاف‌الیه',['صفت','مضاف‌الیه','موصوف','مضاف'],why);
+  };
+
+  /* نقش کلمه‌ها در جمله */
+  const NAMES=W('علی، مریم، رضا، زهرا، سارا، امیر، نرگس، حسین، نیما، فاطمه');
+  const TIME=W('دیروز، دیشب، امروز، پارسال، ناگهان');
+  const FRAMES=[
+    [W('کتاب، دفتر، مداد، کیف'),'از',W('بازار، فروشگاه، نمایشگاه'),'خرید'],
+    [W('نامه، خبر، داستان'),'برای',W('دوستش، مادرش، معلمش'),'نوشت'],
+    [W('توپ، کلید، دستکش'),'در',W('حیاط، پارک، کوچه'),'پیدا کرد'],
+    [W('گل، هدیه، نقاشی'),'به',W('پدرش، خواهرش، دوستش'),'داد'],
+    [W('کتاب، خودکار، دوربین'),'از',W('برادرش، همسایه، دوستش'),'امانت گرفت'],
+    [W('شعر، قصه، متن'),'در',W('کلاس، کتابخانه، جشن'),'خواند']];
+  const ROLES=['نهاد','مفعول','متمم','قید','فعل'];
+  const sentence=(time)=>{const [objs,prep,comps,verb]=pick_(FRAMES),n=pick_(NAMES),o=pick_(objs),c=pick_(comps),t=time?pick_(TIME):'';
+    return {s:`${t?t+' ':''}${n} ${o} را ${prep} ${c} ${verb}.`,parts:{نهاد:n,مفعول:o,متمم:c,فعل:verb,...(t?{قید:t}:{})},prep}};
+  const HINT={نهاد:'دربارهٔ آن خبر داده می‌شود (چه کسی؟).',مفعول:'کار روی آن انجام شده و معمولاً پیش از «را» می‌آید.',متمم:'پس از حرف اضافه آمده است.',قید:'زمان یا چگونگی انجام کار را می‌گوید و می‌شود آن را حذف کرد.',فعل:'کار انجام‌شده را نشان می‌دهد.'};
+  const role=l=>()=>{const x=sentence(l!=='e'),r=pick_(Object.keys(x.parts)),why=`«${x.parts[r]}» ${r} است؛ ${HINT[r]}`;
+    if(l==='m')return mk(`در جملهٔ «${x.s}» کدام ${r} است؟`,x.parts[r],Object.values(x.parts),why);
+    return mk(`در جملهٔ «${x.s}» نقش «${x.parts[r]}» چیست؟`,r,ROLES,why)};
+
+  /* مسند و فعل اسنادی */
+  const SUB=[['هوا',W('سرد، گرم، ابری، پاک، تاریک، دلپذیر')],['آسمان',W('آبی، صاف، ابری، تیره')],['باغ',W('سرسبز، زیبا، خلوت، پرگل')],['کلاس',W('مرتب، ساکت، روشن، شلوغ')],['آب دریا',W('آرام، زلال، سرد، گرم')],['علی',W('خوشحال، خسته، آماده، آرام')]];
+  const mosnad=l=>()=>{const [n,L]=pick_(SUB),m=pick_(L),v=pick_(['است','بود','شد']),s=`${n} ${m} ${v}.`,r=pick_(['نهاد','مسند','فعل اسنادی']),val={نهاد:n,مسند:m,'فعل اسنادی':v}[r],why=`در «${s}» نهاد «${n}»، مسند «${m}» و فعل اسنادی «${v}» است.`;
+    return l==='m'?mk(`در جملهٔ «${s}» ${r} کدام است؟`,val,[n,m,v,'ندارد'],why):mk(`در جملهٔ «${s}» نقش «${val}» چیست؟`,r,['نهاد','مسند','فعل اسنادی','مفعول'],why)};
+
+  /* منادا و ندا */
+  const WHO=W('دوست من، پسرم، دخترم، مادر عزیز، پدر مهربان، دانش‌آموزان، ایران، برادر، خواهرم، فرزندم');
+  const REST=W('به حرف من گوش کن.، خدا نگهدارت باشد.، کتاب بخوان.، همیشه راست بگو.، قدر وقت را بدان.');
+  const ALEF=[['خدایا','خدا'],['پروردگارا','پروردگار'],['دلا','دل'],['سعدیا','سعدی'],['کریما','کریم'],['ملکا','ملک']];
+  const NOT=W('علی به مدرسه رفت.، مادرم غذا پخت.، باران آرام می‌بارید.، دوستم کتاب خواند.، پدر از سر کار آمد.، خدا مهربان است.');
+  const call=l=>()=>{const k=rnd(0,l==='e'?1:3);
+    if(k===3){const [full,base]=pick_(ALEF),m=Math.random()<.5;return mk(m?`در واژهٔ «${full}» منادا کدام است؟`:`در واژهٔ «${full}» نشانهٔ ندا کدام است؟`,m?base:'ا (الف پایانی)',m?[full,'ا','ندارد','یا']:['ای','یا','ندارد',base],`«${full}» = ${base} (منادا) + «ا» (نشانهٔ ندا)`)}
+    if(k===2){const yes=`ای ${pick_(WHO)}، ${pick_(REST)}`;return mk('کدام جمله منادا دارد؟',yes,three(NOT),'منادا کسی یا چیزی است که صدا زده می‌شود؛ «ای» نشانهٔ نداست.')}
+    const who=pick_(WHO),sign=pick_(['ای','ای','یا']),w=sign==='یا'?pick_(['علی','خدای بزرگ','مولای من']):who,s=`${sign} ${w}، ${pick_(REST)}`,m=Math.random()<.6;
+    return mk(m?`در جملهٔ «${s}» منادا کدام است؟`:`در جملهٔ «${s}» حرف ندا کدام است؟`,m?w:sign,m?[sign,s.split('، ')[1].replace('.',''),'ندارد','من']:['ای','یا','را','از',w],`«${sign}» حرف ندا و «${w}» مناداست.`)};
+
+  /* فعل */
+  const VERBS=[['رفتن','رفت','رو'],['نوشتن','نوشت','نویس'],['دیدن','دید','بین'],['خواندن','خواند','خوان'],['خریدن','خرید','خر'],['پرسیدن','پرسید','پرس'],['نشستن','نشست','نشین'],['شنیدن','شنید','شنو'],['خوردن','خورد','خور'],['ساختن','ساخت','ساز'],['دویدن','دوید','دو'],['کاشتن','کاشت','کار']];
+  const PERS=['اول شخص مفرد','دوم شخص مفرد','سوم شخص مفرد','اول شخص جمع','دوم شخص جمع','سوم شخص جمع'];
+  const verb=l=>()=>{const [inf,past,pres]=pick_(VERBS),p=rnd(0,5),T=rnd(0,2),tn=['ماضی (گذشته)','مضارع (حال)','مستقبل (آینده)'];
+    const form=T===0?past+['م','ی','','یم','ید','ند'][p]:T===1?'می‌'+pres+['م','ی','د','یم','ید','ند'][p]:'خواه'+['م','ی','د','یم','ید','ند'][p]+' '+past;
+    const why=`«${form}» از مصدر «${inf}»، ${tn[T]} و ${PERS[p]} است؛ بن ماضی «${past}» و بن مضارع «${pres}».`;
+    if(l==='e')return mk(`فعل «${form}» در چه زمانی است؟`,tn[T],tn,why);
+    if(l==='m')return mk(`شخصِ فعل «${form}» کدام است؟`,PERS[p],PERS,why);
+    const bm=Math.random()<.5;return mk(`${bm?'بن مضارع':'بن ماضی'}ِ فعل «${form}» کدام است؟`,bm?pres:past,[past,pres,inf,form,...VERBS.map(v=>v[bm?2:1])],why)};
+
+  /* گروه‌های واژه‌ای: «کدام … است؟» و «… از کدام نوع است؟» */
+  const classes=(groups,note)=>l=>()=>{const names=Object.keys(groups),n=pick_(names),x=pick_(groups[n]),others=names.filter(y=>y!==n).flatMap(y=>groups[y]),why=`«${x}»: ${n}. ${note[n]||''}`;
+    return l==='e'||(l==='h'&&Math.random()<.5&&names.length>2)?mk(`«${x}» از کدام نوع است؟`,n,names,why):mk(`کدام مورد «${n}» است؟`,x,three(others),why)};
+  const SENT={خبری:W('امروز هوا آفتابی است.، علی کتاب می‌خواند.، ما به اردو رفتیم.، زمین دور خورشید می‌گردد.، مادرم نان خرید.، فردا مدرسه باز است.'),پرسشی:W('کتاب من کجاست؟، آیا تکلیفت را نوشتی؟، چرا دیر آمدی؟، چه کسی در زد؟، ساعت چند است؟، کدام راه نزدیک‌تر است؟'),امری:W('در را ببند.، با دقت گوش کن.، کتابت را بیاور.، زود برگرد.، دست‌هایت را بشوی.، به بزرگ‌ترها احترام بگذار.'),عاطفی:W('چه هوای دل‌انگیزی!، وای، چقدر زیباست!، به‌به، چه گل خوش‌بویی!، آفرین بر تو!، چه شب باشکوهی!، افسوس که دیر شد!')};
+  const WORDS={'اسم':W('کتاب، درخت، مدرسه، علی، دریا، میز، شیراز، پرنده'),'صفت':W('زیبا، بلند، دانا، مهربان، سبز، کوچک، شجاع، تمیز'),'ضمیر':W('من، تو، او، ما، شما، ایشان، آنان، خودم'),'حرف اضافه':W('از، به، در، با، برای، بر، تا، بدون')};
+  const NUM={'مفرد':W('درخت، کتاب، معلم، پرنده، ستاره، دانشمند، کوه، گل'),'جمع':W('درختان، کتاب‌ها، معلمان، پرندگان، ستارگان، دانشمندان، کوه‌ها، گل‌ها، علوم، اشعار')};
+  const BUILD={'واژهٔ ساده':W('کتاب، دست، آسمان، درخت، گوش، سنگ، دریا، چشم، پنجره، میز'),'واژهٔ غیرساده':W('کتابخانه، گلستان، دانش‌آموز، دستبند، کتاب‌فروش، خوش‌رو، سنگدل، نمکدان، هنرمند، باغبان')};
+  const PAIRS=R2(`شاد|خوشحال|غمگین
+بزرگ|عظیم|کوچک
+دانا|آگاه|نادان
+آغاز|شروع|پایان
+زیبا|قشنگ|زشت
+دوست|رفیق|دشمن
+روشن|تابان|تاریک
+شجاع|دلیر|ترسو
+آسان|ساده|دشوار
+نزدیک|قریب|دور
+صلح|آشتی|جنگ
+پیروزی|ظفر|شکست
+خرد|عقل|بی‌خردی
+سخاوتمند|بخشنده|خسیس
+آشکار|پیدا|پنهان`);
+  const syn=l=>()=>{const x=pick_(PAIRS),anti=l==='e'?false:Math.random()<.5,a=anti?x[2]:x[1],wrong=PAIRS.filter(y=>y!==x).map(y=>y[anti?2:1]);
+    return mk(`${anti?'متضاد':'هم‌معنی (مترادف)'} «${x[0]}» کدام است؟`,a,l==='h'?[anti?x[1]:x[2],...three(wrong)]:wrong,`«${x[0]}» با «${x[1]}» هم‌معنی و با «${x[2]}» متضاد است.`)};
+
+  /* آرایه‌ها */
+  const SOUND=R2(`سارا سبد سیب سرخ را سر سفره گذاشت.|س
+شب‌ها شاعر شعر شیرینش را زمزمه می‌کرد، شور و شادی داشت.|ش
+باد با برگ‌های باغ بازی می‌کرد.|ب
+کبوتر کنار کلبه کز کرده بود.|ک
+گل‌های گلدان گوشهٔ گلخانه شکفتند؛ گویی گفتگو می‌کردند.|گ
+من و مادرم مهمان مراسم مهربانی ماه مهر شدیم.|م
+خیزید و خز آرید که هنگام خزان است.|خ
+دریا دور بود و دلم در آرزوی دیدارش.|د
+نسیم نرم نیمه‌شب نوازشم کرد.|ن
+پرنده پرید و پرهایش را پهن کرد.|پ
+چشمهٔ کوچک چه چالاک می‌چرخید.|چ
+فصل فروردین، فرشی از فیروزه می‌گسترد.|ف`);
+  const REPEAT=R2(`باران، باران، دوباره باران آمد.|باران
+امید، تنها امید است که ما را نگه می‌دارد.|امید
+بخوان تا بدانی، بخوان تا بمانی.|بخوان
+ایران خانهٔ من است؛ ایران جان من است.|ایران
+آرام آمد و آرام رفت.|آرام
+مادر یعنی مهر، مادر یعنی خانه.|مادر
+دریا بود و دریا بود تا چشم کار می‌کرد.|دریا
+علم نور است و علم راه است.|علم
+گل بود و گل بود و بوی بهار.|گل
+برخیز و برخیز که صبح آمده است.|برخیز`);
+  const sound=l=>()=>{if(l!=='e'&&Math.random()<.4){const s=Math.random()<.5,x=pick_(s?SOUND:REPEAT),a=s?'واج‌آرایی':'واژه‌آرایی (تکرار)';return mk(`آرایهٔ برجستهٔ «${x[0]}» کدام است؟`,a,['واج‌آرایی','واژه‌آرایی (تکرار)','تضاد','تلمیح'],s?`صدای «${x[1]}» چند بار تکرار شده است.`:`واژهٔ «${x[1]}» تکرار شده است.`)}
+    const x=pick_(SOUND);return mk(`در «${x[0]}» تکرار کدام صدا واج‌آرایی ساخته است؟`,x[1],SOUND.map(y=>y[1]),`صدای «${x[1]}» چند بار تکرار شده و آهنگ ساخته است.`)};
+  const repeat=l=>()=>{const x=pick_(REPEAT);if(l!=='e'&&Math.random()<.4)return mk('کدام جمله واژه‌آرایی (تکرار) دارد؟',x[0],['امروز به کتابخانه رفتیم.','آسمان آبی و صاف بود.','پدرم نان تازه خرید.','معلم درس را توضیح داد.'],`واژهٔ «${x[1]}» تکرار شده است.`);
+    return mk(`در «${x[0]}» کدام واژه تکرار شده و واژه‌آرایی ساخته است؟`,x[1],[...x[0].replace(/[.؛،]/g,'').split(' ').filter((w,_,A)=>w!==x[1]&&w.length>1&&A.indexOf(w)===A.lastIndexOf(w)),...REPEAT.map(y=>y[1])],`واژهٔ «${x[1]}» تکرار شده است.`)};
+  const SIM=[['صورتش','ماه','روشن'],['قدش','سرو','بلند'],['دلش','دریا','بزرگ'],['علی','شیر','شجاع'],['دستانش','یخ','سرد'],['سخنش','عسل','شیرین'],['ارادهٔ او','کوه','استوار'],['موهایش','شب','سیاه'],['برف','پنبه','سفید'],['اشکش','باران','روان'],['لبخندش','گل','زیبا'],['چشمهایش','ستاره','درخشان']];
+  const SP=['مشبه','مشبه‌به','ادات تشبیه','وجه‌شبه'];
+  const simile=l=>()=>{const [a,b,c]=pick_(SIM),d=pick_(['مانند','مثل','همچون','چون']),s=`${a} ${d} ${b} ${c} است.`,vals=[a,b,d,c],i=rnd(0,3),why=`مشبه: ${a} ؛ مشبه‌به: ${b} ؛ ادات: ${d} ؛ وجه‌شبه: ${c}`;
+    if(l==='e')return mk(`در «${s}» به چه چیزی تشبیه شده است (مشبه‌به)؟`,b,[a,c,d],why);
+    return l==='m'?mk(`در «${s}» ${SP[i]} کدام است؟`,vals[i],vals,why):mk(`در تشبیه «${s}» واژهٔ «${vals[i]}» چیست؟`,SP[i],SP,why)};
+  const ARR={
+    'تشخیص (جان‌بخشی)':['ابر گریه می‌کرد.','خورشید به من لبخند زد.','باد در گوش درختان آواز خواند.','کوه با غرور ایستاده بود و فکر می‌کرد.','شب چادرش را بر سر شهر کشید.','گل‌ها از خواب بیدار شدند.'],
+    'تضاد':['شب و روز در پی هم می‌آیند.','پیر و جوان به تماشا آمدند.','در غم و شادی کنار هم بودیم.','دانا و نادان برابر نیستند.','از آغاز تا پایان ماندم.','گاهی سرد است و گاهی گرم.'],
+    'مراعات نظیر':['کتاب و دفتر و قلم روی میز بود.','گل و بلبل و باغ و بهار از راه رسیدند.','ماه و ستاره و آسمان می‌درخشیدند.','دریا و موج و ساحل و کشتی را دیدیم.','تیر و کمان و شمشیر آماده بود.','چشم و ابرو و گوش را نقاشی کرد.'],
+    'مبالغه (اغراق)':['از گریه‌اش دریایی به راه افتاد.','صد سال است که منتظرت هستم! (پس از یک ساعت)','از فریادش آسمان لرزید.','آن‌قدر دویدم که زمین زیر پایم آب شد.','کیفم از یک کوه سنگین‌تر است.','هزار بار گفتم و نشنیدی.'],
+    'کنایه':['او دست و دل باز است.','دهانش بوی شیر می‌دهد.','پایش را از گلیمش درازتر کرد.','او در کارها سنگ تمام می‌گذارد.','گوشش بدهکار این حرف‌ها نیست.','آستین‌ها را بالا زد و کار را آغاز کرد.'],
+    'سجع':['توانگری به هنر است نه به مال، و بزرگی به عقل است نه به سال.','هر نفسی که فرو می‌رود ممدّ حیات است و چون برمی‌آید مفرّح ذات.','محبت را غایت نیست، از بهر آنکه محبوب را نهایت نیست.','ادب مرد به ز دولت اوست؛ هر که ادب آموخت، دولت اندوخت.'],
+    'جناس':['در این بهار، دلم هوای یار و دیار دارد.','دست روزگار، کار ما را زار کرد.','باز آمد آن باز شکاری.','شیر را در کاسه ریخت و از شیر جنگل گفت.'],
+    'تلمیح':['صبر ایوب می‌خواهد تا این کار تمام شود.','مانند رستم از هفت‌خان گذشت.','حُسن او چون یوسف زبانزد شد.','چون آرش، جانش را در کمان گذاشت.','عمر نوح هم برای خواندن این همه کتاب کم است.']};
+  const ANOTE={'تشخیص (جان‌بخشی)':'ویژگی انسان به غیرانسان داده شده است.','تضاد':'دو واژهٔ مخالف کنار هم آمده‌اند.','مراعات نظیر':'واژه‌های مرتبط با هم آمده‌اند.','مبالغه (اغراق)':'چیزی بسیار بزرگ‌تر از واقعیت گفته شده است.','کنایه':'معنای دیگری غیر از معنای ظاهری منظور است.','سجع':'واژه‌های پایانی جمله‌ها هم‌آهنگ‌اند.','جناس':'واژه‌ها در گفتن و نوشتن بسیار شبیه‌اند.','تلمیح':'به داستان یا شخصیتی مشهور اشاره شده است.'};
+  const array=keys=>l=>()=>{const n=pick_(keys),x=pick_(ARR[n]),why=`${n}: ${ANOTE[n]}`;
+    return l==='m'&&Math.random()<.6?mk(`کدام نمونه «${n}» دارد؟`,x,three(Object.keys(ARR).filter(y=>y!==n).map(y=>pick_(ARR[y]))),why):mk(`آرایهٔ برجسته در «${x}» کدام است؟`,n,Object.keys(ARR),why)};
+  const FORMS=R2(`در کدام قالب هر بیت قافیهٔ جداگانه دارد؟|مثنوی|غزل|قصیده|قطعه
+مثنوی معنوی و شاهنامه در چه قالبی‌اند؟|مثنوی|غزل|رباعی|قطعه
+قالبی که چهار مصراع دارد و معمولاً مصراع اول، دوم و چهارم هم‌قافیه‌اند، کدام است؟|رباعی یا دوبیتی|مثنوی|قصیده|مسمط
+غزل بیشتر دربارهٔ چیست؟|عشق و احساس|دستور زبان|آموزش حساب|گزارش خبر
+هر بیت از چند مصراع ساخته می‌شود؟|دو|یک|سه|چهار
+واژهٔ تکراری پایان مصراع‌ها، بعد از قافیه، چه نام دارد؟|ردیف|وزن|بیت|سجع
+واژه‌های هم‌آهنگ پایانی در شعر که حرف‌های آخرشان مشترک است چه نام دارند؟|قافیه|ردیف|مصراع|قالب
+نیمی از یک بیت چه نام دارد؟|مصراع|قافیه|بند|ردیف
+سخن غیرشعری چه نام دارد؟|نثر|نظم|بیت|مصراع`);
+  const forms=l=>()=>{const x=pick_(FORMS);return mk(x[0],x[1],x.slice(2),`جواب درست: ${x[1]}`)};
+
+  const mixOf=gens=>l=>()=>pick_(gens)(l)();
+  const part=(id,ic,name,v,g)=>{const qs=[];const seen=new Set();for(let i=0;i<300&&qs.length<14;i++){const q=g('e')();if(!seen.has(q.t)){seen.add(q.t);qs.push([q.t,q.a,...q.o.filter(x=>x!==q.a)])}}
+    const p={id:'fg_'+id,ic,name,v,g,lv:{e:many(g('e'),10),m:many(g('m'),10),h:many(g('h'),10)}};PARTS12.push(p);return p};
+  const make=list=>list.map(x=>part(...x));
+  const grammar=make([
+    ['sent','💬','انواع جمله',['خبری: خبر می‌دهد.','پرسشی: چیزی می‌پرسد.','امری: دستور یا خواهش است.','عاطفی: احساسی مانند شگفتی یا افسوس را نشان می‌دهد.'],classes(SENT,{})],
+    ['role','🧱','نهاد، مفعول، متمم، قید، فعل',['نهاد: دربارهٔ آن خبر می‌دهیم.','مفعول: کار روی آن انجام می‌شود و معمولاً با «را» می‌آید.','متمم: بعد از حرف اضافه (از، به، در، برای…) می‌آید.','قید: زمان یا چگونگی را می‌گوید و قابل حذف است.','فعل: کار یا حالت را نشان می‌دهد.'],role],
+    ['mosnad','🔗','مسند و فعل اسنادی',['فعل‌های است، بود، شد، گشت و گردید اسنادی‌اند.','مسند حالتی است که به نهاد نسبت داده می‌شود.','مثال: هوا (نهاد) سرد (مسند) شد (فعل اسنادی).'],mosnad],
+    ['combo','🧩','ترکیب وصفی و اضافی',['ترکیب وصفی: موصوف + صفت؛ مثل «گلِ زیبا».','ترکیب اضافی: مضاف + مضاف‌الیه؛ مثل «کتابِ علی».','راه تشخیص: در ترکیب وصفی، واژهٔ دوم ویژگی واژهٔ اول را می‌گوید و معمولاً می‌توان «تر» به آن افزود.'],combo],
+    ['call','📣','منادا و ندا',['منادا کسی یا چیزی است که صدا زده می‌شود.','«ای» و «یا» حرف ندا هستند.','گاهی نشانهٔ ندا «ا» در پایان واژه است: خدایا، پروردگارا.'],call],
+    ['verb','🏃','فعل: زمان، شخص و بن',['زمان‌ها: ماضی، مضارع و مستقبل.','هر فعل شخص (اول، دوم، سوم) و شمار (مفرد، جمع) دارد.','نمونه: بن ماضیِ نوشتن «نوشت» و بن مضارعش «نویس» است.'],verb],
+    ['words','🔤','اسم، صفت، ضمیر و حرف اضافه',['اسم برای نامیدن است.','صفت ویژگی اسم را می‌گوید.','ضمیر جانشین اسم است.','حرف اضافه پیش از متمم می‌آید.'],classes(WORDS,{})],
+    ['num','👥','مفرد و جمع',['مفرد: یک مورد.','نشانه‌های رایج جمع: ها، ان.','بعضی واژه‌ها جمع مکسرند: علم ← علوم، شعر ← اشعار.'],classes(NUM,{})],
+    ['build','🏗️','واژهٔ ساده و غیرساده',['واژهٔ ساده فقط یک جزء معنادار دارد.','واژهٔ غیرساده از دو جزء یا بیشتر ساخته شده است: کتاب + خانه.'],classes(BUILD,{})],
+    ['syn','⚖️','مترادف و متضاد',['مترادف: دو واژه با معنای نزدیک.','متضاد: دو واژه با معنای مخالف.'],syn]]);
+  const arts=make([
+    ['sound','🎵','واج‌آرایی',['واج‌آرایی تکرار یک صدا (واج) در سخن است که آهنگ می‌سازد.','مثال: «خیزید و خز آرید که هنگام خزان است» (تکرار خ و ز).','فرق: در واج‌آرایی صدا و در واژه‌آرایی کلِ واژه تکرار می‌شود.'],sound],
+    ['repeat','🔁','واژه‌آرایی (تکرار)',['تکرار آگاهانهٔ یک واژه برای تأکید و زیبایی سخن است.','مثال: «آرام آمد و آرام رفت».'],repeat],
+    ['simile','🪞','تشبیه و ارکان آن',['مشبه: چیزی که تشبیه می‌شود.','مشبه‌به: چیزی که به آن تشبیه می‌کنیم.','ادات: مانند، مثل، همچون، چون.','وجه‌شبه: ویژگی مشترک.'],simile],
+    ['person','🌳','تشخیص، تضاد و مراعات نظیر',['تشخیص: دادن ویژگی انسان به غیرانسان.','تضاد: آوردن واژه‌های مخالف.','مراعات نظیر: آوردن واژه‌های مرتبط با هم.'],array(['تشخیص (جان‌بخشی)','تضاد','مراعات نظیر'])],
+    ['kin','🎭','کنایه، مبالغه و تلمیح',['کنایه: معنای پوشیده‌ای غیر از ظاهر سخن.','مبالغه: بزرگ‌نمایی بسیار.','تلمیح: اشاره به داستان، آیه یا شخصیتی مشهور.'],array(['کنایه','مبالغه (اغراق)','تلمیح'])],
+    ['saj','🎼','سجع و جناس',['سجع: هم‌آهنگی واژه‌های پایانی جمله‌ها در نثر.','جناس: آمدن واژه‌هایی بسیار شبیه در لفظ، با معنای متفاوت.'],array(['سجع','جناس'])],
+    ['forms','📜','قالب شعر، قافیه و ردیف',['هر بیت دو مصراع دارد.','در مثنوی هر بیت قافیهٔ جدا دارد.','ردیف واژهٔ تکراری بعد از قافیه است.'],forms]]);
+  const exam=(id,name,L)=>part(id,'👑',name,[],mixOf(L.map(p=>p.g)));
+  return {grammar,arts,gx:exam('gx','آزمون کل دستور',grammar),ax:exam('ax','آزمون کل آرایه‌ها',arts),WAS,EZA};
+})();
+GROUPS.push({sub:null,has:'fg_combo',title:'وصفی یا اضافی',g:{'ترکیب وصفی':FG.WAS,'ترکیب اضافی':FG.EZA}});
+const fgHtml=()=>{const g=(title,list,x)=>`<h2>${title}</h2><div class="grid">${list.map((t,i)=>tile(`data-fg="${t.id}"`,['#1971c2','#2b8a3e','#7048e8','#c2255c','#a8430a'][i%5],'#30305c',t.ic,t.name,'آموزش و سؤال',stars_(t.id))).join('')}${tile(`data-part="${x.id}"`,'#8a6d00','#5c4900','👑',x.name,'۳ سطح',stars_(x.id))}</div>`;return g('🧠 دستور زبان',FG.grammar,FG.gx)+g('🎨 آرایه‌های ادبی',FG.arts,FG.ax)};
+function fgLesson(id){
+  const t=PARTS12.find(p=>p.id===id),back=()=>subject('فارسی');stopLesson();R=null;backTo=()=>fgLesson(id);
+  paint(`<div class="hero"><h1>${t.ic} ${t.name}</h1><p>فارسی هفتم</p></div><div class="grid" style="margin-top:16px">${tile('id="cv"','#1971c2','#12528c','🎬','آموزش متحرک','نکته‌ها و حل نمونه‌سؤال','')}${tile('id="cq"','#2b8a3e','#1f6b2e','📝','سؤال‌ها','آسان، متوسط، سخت',stars_(t.id))}</div><div class="row"><button class="btn alt" id="cb">📚 فارسی</button></div>`);
+  $('#cv').onclick=()=>video([['نکته‌های درس',t.v],...solved(t,'m',3)],'آموزش '+t.name,()=>fgLesson(id));
+  $('#cq').onclick=()=>start(id);$('#cb').onclick=back;
+}
 const BOOKS12={'حسابان':['comp','lim','deriv','vertex'],'هندسه':['det','circle'],'ریاضیات گسسته':['mod','comb','graph'],'فیزیک':['motion','force','wave'],'شیمی':['ph','molar'],'ریاضی':['comp','lim','deriv','vertex'],'ریاضی و آمار':['mean','comp']};
 /* ───── دوازدهم: ریاضی، فیزیک و شیمی درس‌به‌درس ─────
    هر درس: [نام، نکته‌ها (با ؛؛ جدا)، سؤال‌ها (سؤال|درست|غلط|غلط|غلط)، سؤال عددی] */
@@ -2237,7 +2498,7 @@ const badKey=e=>e.key==='F12'||e.key==='PrintScreen'||e.key==='Meta'||((e.ctrlKe
 ['paste','dragstart'].forEach(ev=>document.addEventListener(ev,e=>{if(R)e.preventDefault()}));
 ['copy','cut','contextmenu','selectstart'].forEach(ev=>document.addEventListener(ev,e=>{if(R)e.preventDefault()}));
 new MutationObserver(()=>{document.body.classList.toggle('playing',!!R);if(!R)endFull()}).observe($('#app'),{childList:true});
-$('#profBtn').onclick=profile;
+$('#profBtn').onclick=()=>profile();
 $('#homeBtn').onclick=home;
 $('#sndBtn').onclick=()=>{sound=!sound;$('#sndBtn').textContent=sound?'🔊':'🔇'};
 header();home();
